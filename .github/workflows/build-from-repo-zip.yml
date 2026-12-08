@@ -1,0 +1,161 @@
+name: 编译 iOS 安装包 + 部署网页版
+
+# 说明：这个工作流适合「仓库里只有一个 zip 压缩包」的情况。
+# 它会先解压 zip，再按 Capacitor 流程编译出未签名 ipa，同时把 www 部署成网页版。
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  build-ipa:
+    name: 编译未签名 ipa
+    runs-on: macos-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v4
+
+      - name: 解压工程
+        run: |
+          set -euo pipefail
+          mkdir -p src
+          ZIP="$(ls *.zip | head -n 1)"
+          echo "找到压缩包：$ZIP"
+          unzip -q "$ZIP" -d src
+          if [ -f src/package.json ]; then
+            ROOT=src
+          else
+            ROOT="$(dirname "$(find src -maxdepth 3 -name package.json | head -n 1)")"
+          fi
+          echo "工程目录：$ROOT"
+          test -f "$ROOT/package.json"
+          test -f "$ROOT/capacitor.config.json"
+          echo "ROOT=$ROOT" >> "$GITHUB_ENV"
+
+      - name: 安装 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: 安装依赖
+        run: cd "$ROOT" && npm install
+
+      - name: 生成 iOS 工程
+        run: cd "$ROOT" && npx cap add ios
+
+      - name: 同步网页资源
+        run: cd "$ROOT" && npx cap sync ios
+
+      - name: 替换 App 图标
+        run: |
+          set -euo pipefail
+          ICONSET="$ROOT/ios/App/App/Assets.xcassets/AppIcon.appiconset"
+          ls -l "$ICONSET"
+          for f in "$ICONSET"/*.png; do
+            cp "$ROOT/icon/appicon-1024.png" "$f"
+          done
+
+      - name: 替换启动图
+        run: |
+          set -euo pipefail
+          SPLASH="$ROOT/ios/App/App/Assets.xcassets/Splash.imageset"
+          if [ -d "$SPLASH" ]; then
+            for f in "$SPLASH"/*.png; do
+              cp "$ROOT/icon/splash-blank.png" "$f"
+            done
+          fi
+
+      - name: 设置音频会话（失败不影响编译）
+        run: |
+          python3 - <<'PY' || true
+          import re
+          p = 'ios/App/App/AppDelegate.swift'
+          s = open(p, encoding='utf-8').read()
+          if 'AVFoundation' not in s:
+              s = s.replace('import UIKit', 'import UIKit\nimport AVFoundation', 1)
+              m = re.search(r'func application\(_ application: UIApplication, didFinishLaunchingWithOptions.*?\n', s)
+              if m:
+                  inject = ('        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])\n'
+                            '        try? AVAudioSession.sharedInstance().setActive(true)\n')
+                  s = s[:m.end()] + inject + s[m.end():]
+                  open(p, 'w', encoding='utf-8').write(s)
+                  print('音频会话已设置为 playback')
+          PY
+
+      - name: 编译（不签名）
+        run: |
+          set -euo pipefail
+          cd "$ROOT/ios/App"
+          xcodebuild \
+            -workspace App.xcworkspace \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath "$GITHUB_WORKSPACE/build" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: 打包成 ipa
+        run: |
+          set -euo pipefail
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/App.app Payload/
+          zip -qry 豆芽PC肌训练-unsigned.ipa Payload
+          ls -lh 豆芽PC肌训练-unsigned.ipa
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: douya-pc-unsigned-ipa
+          path: 豆芽PC肌训练-unsigned.ipa
+          retention-days: 30
+
+  deploy-pages:
+    name: 部署网页版（需要先开启 Pages）
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v4
+
+      - name: 取出网页目录
+        run: |
+          set -euo pipefail
+          mkdir -p out tmp
+          ZIP="$(ls *.zip | head -n 1)"
+          unzip -q "$ZIP" -d tmp
+          if [ -d tmp/www ]; then
+            WWW=tmp/www
+          else
+            WWW="$(dirname "$(find tmp -maxdepth 3 -name index.html | head -n 1)")"
+          fi
+          echo "网页目录：$WWW"
+          cp -R "$WWW/." out/
+          ls out | head -n 20
+
+      - name: 配置 Pages
+        uses: actions/configure-pages@v5
+
+      - name: 打包网页
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: out
+
+      - name: 发布
+        id: deployment
+        uses: actions/deploy-pages@v4
