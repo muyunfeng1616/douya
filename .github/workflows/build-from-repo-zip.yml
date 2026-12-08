@@ -1,7 +1,8 @@
 name: 编译 iOS 安装包 + 部署网页版
 
-# 说明：这个工作流适合「仓库里只有一个 zip 压缩包」的情况。
-# 它会先解压 zip，再按 Capacitor 流程编译出未签名 ipa，同时把 www 部署成网页版。
+# 适合「仓库里只有一个 zip 压缩包」的情况：
+# 先解压 zip（用 Python，避开中文文件名在 macOS 上的解压问题），
+# 再按 Capacitor 流程编译出未签名 ipa，同时把 www 部署成网页版。
 
 on:
   workflow_dispatch:
@@ -25,20 +26,42 @@ jobs:
 
       - name: 解压工程
         run: |
-          set -euo pipefail
-          mkdir -p src
-          ZIP="$(ls *.zip | head -n 1)"
-          echo "找到压缩包：$ZIP"
-          unzip -q "$ZIP" -d src
-          if [ -f src/package.json ]; then
-            ROOT=src
-          else
-            ROOT="$(dirname "$(find src -maxdepth 3 -name package.json | head -n 1)")"
-          fi
-          echo "工程目录：$ROOT"
-          test -f "$ROOT/package.json"
-          test -f "$ROOT/capacitor.config.json"
-          echo "ROOT=$ROOT" >> "$GITHUB_ENV"
+          python3 - <<'PY'
+          import os, zipfile
+
+          zips = [f for f in os.listdir('.') if f.lower().endswith('.zip')]
+          assert zips, '仓库里没有找到 zip 压缩包'
+          z = zips[0]
+          print('找到压缩包：', z)
+
+          os.makedirs('src', exist_ok=True)
+          skipped = 0
+          with zipfile.ZipFile(z) as zf:
+              for info in zf.infolist():
+                  name = info.filename
+                  if name.endswith('/'):
+                      continue
+                  # 预览图只是给人看的，构建用不到，跳过以免中文名报错
+                  if 'preview/' in name:
+                      skipped += 1
+                      continue
+                  try:
+                      zf.extract(info, 'src')
+                  except Exception as e:
+                      skipped += 1
+                      print('跳过：', name, e)
+          print('跳过的文件数：', skipped)
+
+          root = None
+          for base, dirs, files in os.walk('src'):
+              if 'package.json' in files and 'capacitor.config.json' in files:
+                  root = base
+                  break
+          assert root, 'zip 里没有找到 package.json / capacitor.config.json'
+          print('工程目录：', root)
+          with open(os.environ['GITHUB_ENV'], 'a') as fh:
+              fh.write('ROOT=%s\n' % root)
+          PY
 
       - name: 安装 Node
         uses: actions/setup-node@v4
@@ -121,7 +144,7 @@ jobs:
           retention-days: 30
 
   deploy-pages:
-    name: 部署网页版（需要先开启 Pages）
+    name: 部署网页版
     runs-on: ubuntu-latest
     timeout-minutes: 15
     continue-on-error: true
@@ -135,18 +158,29 @@ jobs:
 
       - name: 取出网页目录
         run: |
-          set -euo pipefail
-          mkdir -p out tmp
-          ZIP="$(ls *.zip | head -n 1)"
-          unzip -q "$ZIP" -d tmp
-          if [ -d tmp/www ]; then
-            WWW=tmp/www
-          else
-            WWW="$(dirname "$(find tmp -maxdepth 3 -name index.html | head -n 1)")"
-          fi
-          echo "网页目录：$WWW"
-          cp -R "$WWW/." out/
-          ls out | head -n 20
+          python3 - <<'PY'
+          import os, zipfile
+
+          z = [f for f in os.listdir('.') if f.lower().endswith('.zip')][0]
+          print('压缩包：', z)
+          os.makedirs('out', exist_ok=True)
+          count = 0
+          with zipfile.ZipFile(z) as zf:
+              for info in zf.infolist():
+                  name = info.filename
+                  if name.endswith('/') or 'www/' not in name:
+                      continue
+                  sub = name.split('www/', 1)[1]
+                  if not sub:
+                      continue
+                  tgt = os.path.join('out', sub)
+                  os.makedirs(os.path.dirname(tgt) or '.', exist_ok=True)
+                  with open(tgt, 'wb') as fh:
+                      fh.write(zf.read(info))
+                  count += 1
+          print('已取出文件数：', count)
+          assert os.path.exists('out/index.html'), 'out 里没有 index.html'
+          PY
 
       - name: 配置 Pages
         uses: actions/configure-pages@v5
